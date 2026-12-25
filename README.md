@@ -60,7 +60,7 @@ dsh plugin --profile web add @weibaohui/dsh-settings-ui -w
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
-| 0.3.0 | 0.2.2-rc.5 / 0.3.0-rc.4 / 0.3.0-rc.5 | 2026-12-25 修复 issue #3：旧宿主保留 `requestRejection` 回退，新宿主 `auth: 'required'` + owner peer；拒绝统一返回非空 JSON，`connection` 访问/调用异常 fail-closed 403；旧宿主 401/403/503 状态码语义不变 |
+| 0.3.0 | 0.2.2-rc.5 / 0.3.0-rc.4 / 0.3.0-rc.5 | 2026-12-25 修复 issue #3：旧宿主保留 `requestRejection` 回退，新宿主 `auth: 'required'` + owner peer；**进入插件 handler 后**产生的鉴权拒绝返回非空 JSON（DSH 0.3 宿主在进入 handler 前直接返回纯文本 401/403，不归插件控制），`connection` 访问/调用异常 fail-closed 403；旧宿主 401/403/503 状态码语义不变 |
 | 0.2.11 | 0.2.1-rc.2 | 修复 issue #2：冷启动约半数概率设置无法持久化——插件转 ESM（`src/index.mjs`，top-level await 动态 import schemastery：与宿主共享同一份 in-flight 模块记录，消除 `ERR_REQUIRE_ESM_RACE_CONDITION`；加载失败仍归一成 undefined 退回进程内兜底，静态 import 会让整个插件含悬浮球 UI 加载失败）；package.json 声明 `@deepseek-ai/schemastery ~3.18.5`（此前零声明，全靠别的包 hoist 顺带）；persist 失败回 503 + `ok:false`、client 保存失败显示错误不再闪"已保存"；已在 @deepseek-ai/dsh@0.2.1-rc.2 下核对宿主行为（插件经 `import()` 加载、`registry.plugin` 注册时快照 Config——事后回填无效），并发 import 模拟冷启动 8/8 拿到 Config |
 | 0.2.10 | 0.2.0-rc.2 | 选择器改用稳定属性 `[data-shortcut-modal="settings"]`（hash 无关），修复 0.2.0 desktop app 面板 hash 由 `VOzbGW` 变 `Dws9Sa` 致 CSS 命中 0 元素、尺寸/透明度/背景全失效；`engines.dsh` 提升到 `>=0.2.0-rc.2` |
 | 0.2.9 | 0.1.7-rc.2 | 修复降级路径 Config 导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |

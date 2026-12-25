@@ -93,6 +93,9 @@ const fakeRes = () => {
   res.end = (payload) => { res.body = payload === undefined || payload === null ? '' : String(payload) }
   return res
 }
+// 测试直接调用插件 handler，只覆盖「进入 handler 后」的鉴权拒绝（非空 JSON）。
+// DSH 0.3 宿主在进入 handler 前会把无凭据 / 错 Origin / 已中止 peer 直接拒为
+// 纯文本 401/403，该路径由宿主负责，不在下列 JSON 断言范围内。
 const call = async (route, method, url, body, options = {}) => {
   const req = fakeReq(method, url)
   if (body !== undefined) {
@@ -150,7 +153,7 @@ test('every route sits behind the connection trust fence', async () => {
   assert.equal(res.status, 401, 'unauthenticated status read is refused')
   assert.match(res.headers['content-type'], /^application\/json/)
   assert.match(res.headers['cache-control'], /no-store/)
-  assert.ok(res.rawBody.length > 0, 'rejection body must not be empty')
+  assert.ok(res.rawBody.length > 0, '插件 handler 内的拒绝 body 不能为空')
   assert.equal(typeof res.json.error, 'string')
 })
 
@@ -289,8 +292,8 @@ function assertJsonError(res, status, pattern) {
   assert.equal(res.status, status)
   assert.match(res.headers['content-type'] || '', /^application\/json/)
   assert.match(res.headers['cache-control'] || '', /no-store/)
-  assert.notEqual(res.rawBody, '', '拒绝响应必须是非空 JSON')
-  assert.ok(res.json && typeof res.json === 'object', '拒绝响应必须是 JSON 对象')
+  assert.notEqual(res.rawBody, '', '插件 handler 内的鉴权拒绝必须是非空 JSON')
+  assert.ok(res.json && typeof res.json === 'object', '插件 handler 内的鉴权拒绝必须是 JSON 对象')
   assert.equal(typeof res.json.error, 'string')
   assert.ok(res.json.error.length > 0)
   if (pattern) assert.match(res.json.error, pattern)
@@ -310,7 +313,7 @@ test('新宿主：路由声明 auth required，owner peer 放行且不调用旧 
   assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
 })
 
-test('新宿主：无 peer / 非 owner / 已中止 peer 返回非空 JSON 403/401', async () => {
+test('新宿主（直接调用插件 handler）：无 peer / 非 owner / 已中止 peer 返回非空 JSON 403/401', async () => {
   const env = makeHarness({ mode: 'new', settings: makeSettingsService() })
   const cases = [
     { peer: undefined, status: 403, pattern: /peer/i },
@@ -343,7 +346,7 @@ test('新宿主：connection getter 抛错也不影响 owner peer 放行', async
   assert.equal(res.json.settings.size, 'default')
 })
 
-test('旧宿主：requestRejection 状态码保留且拒绝返回非空 JSON', async () => {
+test('旧宿主（插件 handler 路径）：requestRejection 状态码保留且返回非空 JSON', async () => {
   for (const status of [401, 403, 503]) {
     const env = makeHarness({ rejection: status })
     const res = await call(env.routes[0], 'GET', '/dsh-settings-ui/api/status')

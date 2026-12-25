@@ -149,7 +149,9 @@ function saneConfigValues(config, defaults) {
 // 0.3.x 已移除 connection.requestRejection：webServer 按路由 auth:'required'
 // 在进入 handler 前完成 Host/Origin + 凭据准入，并把准入的 Peer 作为末尾参数
 // 传入。旧宿主（<= 0.2.2）只传 (req, res)，继续用 requestRejection 兜底。
-// 任何拒绝都返回非空 JSON；访问/调用抛错一律 fail-closed 403。
+// 进入插件 handler 后的鉴权拒绝都返回非空 JSON；访问/调用抛错一律 fail-closed
+// 403。注意：0.3.x 宿主在进入 handler 前的准入拒绝（无 cookie / 错 Origin /
+// 已中止 peer）由宿主直接返回纯文本 401/403，插件 sendAuthError 不覆盖这些响应。
 
 function normalizeAuthStatus(status) {
   return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 403
