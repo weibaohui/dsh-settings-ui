@@ -130,7 +130,7 @@ test('持续 FileLockError：有界重试后仍 503，返回清晰的锁冲突�
     assert.equal(res.json.settings.size, 'full', '内存兜底仍生效')
     assert.equal(settings.calls.length, 3, '默认策略：首次 + 2 次重试 = 3 次尝试')
     assert.ok(env.warnings.some((w) => w.includes('重试耗尽')))
-    assert.deepEqual({ ...__internals.DEFAULT_PERSIST_RETRY }, { maxRetries: 2, baseDelayMs: 250, budgetMs: 4500 })
+    assert.deepEqual({ ...__internals.DEFAULT_PERSIST_RETRY }, { maxRetries: 2, baseDelayMs: 250, budgetMs: 5500 })
   } finally {
     env.dispose()
   }

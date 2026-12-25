@@ -224,8 +224,9 @@ function legacySettingsPath() {
 // FileLockError(FILE_LOCK_TIMEOUT)。并发写 profile（宿主/其它插件/用户点保存
 // 撞车）时立即回 503 太脆；这里做有界短重试 + 指数退避：最多 2 次重试，且总
 // 重试窗口受 budgetMs 约束（重试判定计入上次尝试耗时，预算不足即停，避免请求
-// 长时间阻塞；快速失败时可用满 2 次重试，慢速 2s 锁超时时最多 2 次尝试）。
-const DEFAULT_PERSIST_RETRY = Object.freeze({ maxRetries: 2, baseDelayMs: 250, budgetMs: 4500 })
+// 长时间阻塞）。快速失败时可用满 2 次重试（3 次尝试）；真实宿主一次锁超时
+// 约 2.0–2.3s，5500ms 预算保证还能再试一次（2 次尝试、约 4.8s 封顶）。
+const DEFAULT_PERSIST_RETRY = Object.freeze({ maxRetries: 2, baseDelayMs: 250, budgetMs: 5500 })
 let persistRetryPolicy = { ...DEFAULT_PERSIST_RETRY }
 
 function setPersistRetryPolicy(patch) {
