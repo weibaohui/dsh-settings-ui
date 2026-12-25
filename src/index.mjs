@@ -145,6 +145,73 @@ function saneConfigValues(config, defaults) {
   return out
 }
 
+// ── DSH 0.3 宿主鉴权契约（issue #3）──────────────────────────────────────
+// 0.3.x 已移除 connection.requestRejection：webServer 按路由 auth:'required'
+// 在进入 handler 前完成 Host/Origin + 凭据准入，并把准入的 Peer 作为末尾参数
+// 传入。旧宿主（<= 0.2.2）只传 (req, res)，继续用 requestRejection 兜底。
+// 任何拒绝都返回非空 JSON；访问/调用抛错一律 fail-closed 403。
+
+function normalizeAuthStatus(status) {
+  return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 403
+}
+
+function authErrorMessage(status) {
+  if (status === 401) return 'unauthorized: connection trust check rejected the request'
+  if (status === 503) return 'authentication unavailable: connection trust check failed'
+  return 'forbidden: connection trust check rejected the request'
+}
+
+function sendAuthError(res, status, error) {
+  const safe = normalizeAuthStatus(status)
+  const message = typeof error === 'string' && error !== '' ? error : authErrorMessage(safe)
+  try {
+    res.writeHead(safe, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ error: message }))
+  } catch { /* 客户端早断：响应写不回去就算了 */ }
+}
+
+function resolvePermissionRejection(ctx, req, hasPeerArg, peer, logger) {
+  if (hasPeerArg) {
+    if (peer === null || typeof peer !== 'object') {
+      return { status: 403, error: 'forbidden: authenticated peer required' }
+    }
+    const principal = peer.principal
+    if (principal === null || typeof principal !== 'object' || principal.kind !== 'owner') {
+      return { status: 403, error: 'forbidden: owner access required' }
+    }
+    if (peer.signal !== undefined && peer.signal !== null && peer.signal.aborted === true) {
+      return { status: 401, error: 'unauthorized: peer is no longer active' }
+    }
+    return undefined
+  }
+  let connection
+  try {
+    connection = ctx.connection
+  } catch (error) {
+    try { logger.warn(`connection 服务访问失败，按未认证拒绝: ${error && error.message || error}`) } catch {}
+    return { status: 403, error: 'forbidden: connection trust check failed' }
+  }
+  if (connection === undefined || connection === null) return undefined
+  if (typeof connection.requestRejection !== 'function') {
+    // 只有 admit() 的过渡宿主本应经 webServer 传入 peer；没有 peer 就 fail-closed。
+    // 两者都没有的更早宿主没有鉴权栅栏，保持放行。
+    if (typeof connection.admit === 'function') {
+      return { status: 403, error: 'forbidden: authenticated peer required' }
+    }
+    return undefined
+  }
+  let rejection
+  try {
+    rejection = connection.requestRejection(req)
+  } catch (error) {
+    try { logger.warn(`connection trust check 抛错: ${error && error.message || error}`) } catch {}
+    return { status: 403, error: 'forbidden: connection trust check failed' }
+  }
+  if (rejection === undefined || rejection === null) return undefined
+  const status = normalizeAuthStatus(rejection)
+  return { status, error: authErrorMessage(status) }
+}
+
 function legacySettingsPath() {
   const home = process.env.DSH_HOME ? join(process.env.DSH_HOME) : homedir() + '/.dsh'
   return join(home, 'settings.yaml.imported')
@@ -292,15 +359,22 @@ export default {
     ctx.effect(() => ctx.webServer.register({
       kind: 'prefix',
       path: '/dsh-settings-ui/api',
-      handler: async (req, res) => {
-          // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
-          // 加浏览器认证，防止本机任意网页跨站调用。
-          const rejection = ctx.connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection)
-            res.end()
-            return
-          }
+      // 新宿主（0.3.x）由 webServer 按 auth:'required' 完成准入并传入 owner
+      // peer；旧宿主只传 (req, res)，由 resolvePermissionRejection 回退到
+      // connection.requestRejection。新宿主路径绝不触碰 connection API。
+      auth: 'required',
+      handler: async (req, res, ...hostArgs) => {
+        const authError = resolvePermissionRejection(
+          ctx,
+          req,
+          hostArgs.length > 0,
+          hostArgs[hostArgs.length - 1],
+          logger,
+        )
+        if (authError !== undefined) {
+          sendAuthError(res, authError.status, authError.error)
+          return
+        }
         try {
           const url = new URL(req.url || '/', 'http://dsh.local')
           const apiPath = url.pathname.replace(/\/+$/, '')
