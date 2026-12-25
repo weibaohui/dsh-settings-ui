@@ -2,6 +2,7 @@
 // 首次锁超时后成功；持续失败仍 503；总时长受控；非锁错误不重试。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 
 const plugin = (await import('../src/index.mjs')).default
 const { __internals } = plugin
@@ -241,4 +242,18 @@ test('isLockTimeoutError 识别 FileLockError 的 code / name / 消息', () => {
   // 宿主若把 FileLockError 包一层 cause，也能识别
   assert.equal(__internals.isLockTimeoutError(new Error('update failed', { cause: fileLockError() })), true)
   assert.equal(__internals.isLockTimeoutError(new Error('wrap', { cause: new Error('boom') })), false)
+})
+
+test('重试等待 timer 不 unref：无其它句柄的子进程不会提前退出', () => {
+  const entry = new URL('../src/index.mjs', import.meta.url).href
+  const script = [
+    `import plugin from ${JSON.stringify(entry)}`,
+    'const startedAt = Date.now()',
+    'await plugin.__internals.sleep(120)',
+    "if (Date.now() - startedAt < 100) { console.error('slept too short'); process.exit(2) }",
+    "console.log('SLEEP_OK')",
+  ].join('\n')
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' })
+  assert.equal(child.status, 0, child.stderr)
+  assert.match(child.stdout, /SLEEP_OK/, 'sleep 未 unref 时子进程应等满 120ms 后正常输出')
 })

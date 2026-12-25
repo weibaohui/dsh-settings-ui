@@ -251,10 +251,9 @@ function isLockTimeoutError(error) {
   return false
 }
 
-const sleep = (ms) => new Promise((resolve) => {
-  const timer = setTimeout(resolve, ms)
-  if (typeof timer.unref === 'function') timer.unref()
-})
+// 不 unref：请求重试期间的等待属于活跃工作；unref 会让没有其它句柄的进程
+// （如 node:test 子进程或优雅退出阶段）提前结束事件循环，等待中的 Promise 永不 resolve。
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // 测试缝隙：预注入 legacy yaml 文本，单测不依赖本机宿主残留文件。
 // undefined = 未注入（读真实文件）；null = 明确无文件；字符串 = 注入内容。
@@ -272,7 +271,7 @@ export default {
   __internals: {
     DEFAULTS, NS, settingsSchema, sanitizeSettingsPatch, normalizeBgMode, isPristine,
     parseLegacySettingsYaml, legacySettingsPath, __seedLegacyYaml,
-    isLockTimeoutError, setPersistRetryPolicy, DEFAULT_PERSIST_RETRY,
+    isLockTimeoutError, setPersistRetryPolicy, DEFAULT_PERSIST_RETRY, sleep,
   },
 
   apply(ctx, config = {}) {
