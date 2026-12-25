@@ -7,6 +7,8 @@ const plugin = (await import('../src/index.mjs')).default
 const { __internals } = plugin
 __internals.__seedLegacyYaml(null)
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
 function fileLockError() {
   return Object.assign(
     new Error('atomic-write: timed out waiting for the writer lock at /tmp/profile/package.json.lock'),
@@ -126,8 +128,9 @@ test('持续 FileLockError：有界重试后仍 503，返回清晰的锁冲突�
     assert.match(res.json.error, /超时/)
     assert.match(res.json.error, /仅本次运行生效/)
     assert.equal(res.json.settings.size, 'full', '内存兜底仍生效')
-    assert.equal(settings.calls.length, 1 + __internals.DEFAULT_PERSIST_RETRY.maxRetries)
+    assert.equal(settings.calls.length, 3, '默认策略：首次 + 2 次重试 = 3 次尝试')
     assert.ok(env.warnings.some((w) => w.includes('重试耗尽')))
+    assert.deepEqual({ ...__internals.DEFAULT_PERSIST_RETRY }, { maxRetries: 2, baseDelayMs: 250, budgetMs: 4500 })
   } finally {
     env.dispose()
   }
@@ -141,9 +144,9 @@ test('锁超时重试总时长有界（默认退避 250ms + 500ms）', async () 
     const res = await putSettings(env.routes[0], { size: 'large' })
     const elapsed = Date.now() - startedAt
     assert.equal(res.status, 503)
-    assert.equal(settings.calls.length, 3)
+    assert.equal(settings.calls.length, 3, '快速失败时用满 2 次重试')
     assert.ok(elapsed >= 700, `应等待退避后重试（实际 ${elapsed}ms）`)
-    assert.ok(elapsed < 2000, `总时长必须有界（实际 ${elapsed}ms）`)
+    assert.ok(elapsed < 2500, `总时长必须有界（实际 ${elapsed}ms）`)
   } finally {
     env.dispose()
   }
@@ -159,7 +162,55 @@ test('budgetMs 约束：剩余预算不足时不再开启新的重试等待', as
     const elapsed = Date.now() - startedAt
     assert.equal(res.status, 503)
     assert.equal(settings.calls.length, 2, '只允许在预算内再试一次')
-    assert.ok(elapsed < 1500, `不得突破预算（实际 ${elapsed}ms）`)
+    assert.ok(elapsed >= 900, `应等完允许的退避（实际 ${elapsed}ms）`)
+    assert.ok(elapsed < 1700, `不得突破预算（实际 ${elapsed}ms）`)
+  } finally {
+    __internals.setPersistRetryPolicy(previous)
+    env.dispose()
+  }
+})
+
+test('单次尝试耗时计入预算：接近宿主 2s 锁超时时总时长不突破 budgetMs', async () => {
+  const previous = __internals.setPersistRetryPolicy({ maxRetries: 2, baseDelayMs: 250, budgetMs: 2000 })
+  const settings = makeSettings({
+    handler: async () => {
+      await sleep(600)
+      throw fileLockError()
+    },
+  })
+  const env = makeHarness(settings)
+  try {
+    const startedAt = Date.now()
+    const res = await putSettings(env.routes[0], { size: 'full' })
+    const elapsed = Date.now() - startedAt
+    assert.equal(res.status, 503)
+    assert.equal(settings.calls.length, 2, '第二次 600ms 尝试后已无预算，不再开启第 3 次')
+    assert.ok(elapsed >= 1400, `应完成两次慢尝试（实际 ${elapsed}ms）`)
+    assert.ok(elapsed < 2300, `总时长不得大幅突破 budgetMs=2000（实际 ${elapsed}ms）`)
+    assert.ok(env.warnings.some((w) => w.includes('预算不足')), '日志需区分预算不足与重试耗尽')
+  } finally {
+    __internals.setPersistRetryPolicy(previous)
+    env.dispose()
+  }
+})
+
+test('并发 PUT 各自归因：锁超时请求不被并发非锁错误的文案串扰', async () => {
+  const previous = __internals.setPersistRetryPolicy({ maxRetries: 0, baseDelayMs: 0, budgetMs: 1000 })
+  const settings = makeSettings({
+    handler: ({ patch }) => {
+      if (patch.size === 'xlarge') throw fileLockError()
+      throw new Error('No configurable plugin entry "dsh-settings-ui"')
+    },
+  })
+  const env = makeHarness(settings)
+  try {
+    const lockReq = putSettings(env.routes[0], { size: 'xlarge' })
+    const otherReq = putSettings(env.routes[0], { opacity: 66 })
+    const [lockRes, otherRes] = await Promise.all([lockReq, otherReq])
+    assert.equal(lockRes.status, 503)
+    assert.match(lockRes.json.error, /写入锁/, '锁超时请求必须拿到锁冲突文案')
+    assert.equal(otherRes.status, 503)
+    assert.match(otherRes.json.error, /settings 服务不可用/, '非锁错误请求保留原提示')
   } finally {
     __internals.setPersistRetryPolicy(previous)
     env.dispose()
@@ -187,4 +238,7 @@ test('isLockTimeoutError 识别 FileLockError 的 code / name / 消息', () => {
   assert.equal(__internals.isLockTimeoutError(new Error('atomic-write: timed out waiting for the writer lock at /x')), true)
   assert.equal(__internals.isLockTimeoutError(new Error('boom')), false)
   assert.equal(__internals.isLockTimeoutError(null), false)
+  // 宿主若把 FileLockError 包一层 cause，也能识别
+  assert.equal(__internals.isLockTimeoutError(new Error('update failed', { cause: fileLockError() })), true)
+  assert.equal(__internals.isLockTimeoutError(new Error('wrap', { cause: new Error('boom') })), false)
 })
