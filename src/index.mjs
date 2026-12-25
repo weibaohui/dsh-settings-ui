@@ -219,6 +219,31 @@ function legacySettingsPath() {
   return join(home, 'settings.yaml.imported')
 }
 
+// ── 保存路径的写锁超时重试（批次 7）──────────────────────────────────────
+// 宿主 @deepseek-ai/dsh-atomic-write 的 withFileLock 默认等锁 2s，超时抛
+// FileLockError(FILE_LOCK_TIMEOUT)。并发写 profile（宿主/其它插件/用户点保存
+// 撞车）时立即回 503 太脆；这里做有界短重试 + 指数退避：最多 2 次重试，且总
+// 重试窗口受 budgetMs 约束（超时后不再开启新的等待，避免请求长时间阻塞）。
+const DEFAULT_PERSIST_RETRY = Object.freeze({ maxRetries: 2, baseDelayMs: 250, budgetMs: 4500 })
+let persistRetryPolicy = { ...DEFAULT_PERSIST_RETRY }
+
+function setPersistRetryPolicy(patch) {
+  const previous = { ...persistRetryPolicy }
+  persistRetryPolicy = { ...DEFAULT_PERSIST_RETRY, ...(patch || {}) }
+  return previous
+}
+
+function isLockTimeoutError(error) {
+  if (error === null || error === undefined) return false
+  if (error.code === 'FILE_LOCK_TIMEOUT' || error.name === 'FileLockError') return true
+  return /timed out waiting for the writer lock/i.test(String(error.message || ''))
+}
+
+const sleep = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(resolve, ms)
+  if (typeof timer.unref === 'function') timer.unref()
+})
+
 // 测试缝隙：预注入 legacy yaml 文本，单测不依赖本机宿主残留文件。
 // undefined = 未注入（读真实文件）；null = 明确无文件；字符串 = 注入内容。
 let __legacyYamlOverride
@@ -232,7 +257,11 @@ export default {
   name: NS,
   inject: ['settings', 'webServer', 'connection'],
   Config,
-  __internals: { DEFAULTS, NS, settingsSchema, sanitizeSettingsPatch, normalizeBgMode, isPristine, parseLegacySettingsYaml, legacySettingsPath, __seedLegacyYaml },
+  __internals: {
+    DEFAULTS, NS, settingsSchema, sanitizeSettingsPatch, normalizeBgMode, isPristine,
+    parseLegacySettingsYaml, legacySettingsPath, __seedLegacyYaml,
+    isLockTimeoutError, setPersistRetryPolicy, DEFAULT_PERSIST_RETRY,
+  },
 
   apply(ctx, config = {}) {
     // 宿主可能过滤插件 logger 输出；console.error 走 stderr 保底可见（launchd 下进 err.log，同 dsh-webdav-server）
@@ -245,6 +274,7 @@ export default {
     const base = { ...DEFAULTS, ...saneConfigValues(config, DEFAULTS) }
     let liveSettings = {} // settings 文档里的实时 volatile 值（事件驱动刷新）
     let memoryPatch = {} // settings 写回缺席/失败时的进程内兜底
+    let lastPersistLockTimeout = false
 
     // 0.1.7：读取本命名空间在 settings 文档里的投影（describe 的 volatile 字段）。
     // user 字段是 profile override——为空表示这个 profile 从未写回过。
@@ -268,18 +298,33 @@ export default {
       return v
     }
 
-    /** 持久化写回（0.1.7 settings.update）；失败退回进程内兜底并告警。 */
+    /** 持久化写回（0.1.7 settings.update）；写锁超时有界重试，最终失败退回进程内兜底并告警。 */
     async function persist(patch) {
       memoryPatch = { ...memoryPatch, ...patch }
-      if (ctx.settings && typeof ctx.settings.update === 'function') {
+      lastPersistLockTimeout = false
+      if (!ctx.settings || typeof ctx.settings.update !== 'function') return false
+      const { maxRetries, baseDelayMs, budgetMs } = persistRetryPolicy
+      const startedAt = Date.now()
+      for (let attempt = 0; ; attempt += 1) {
         try {
           await ctx.settings.update(NS, patch)
           return true
         } catch (e) {
+          const lockTimeout = isLockTimeoutError(e)
+          if (lockTimeout && attempt < maxRetries) {
+            const wait = baseDelayMs * (2 ** attempt)
+            if (Date.now() - startedAt + wait < budgetMs) {
+              logger.warn(`settings 写入锁被占用（${e && e.message}），${wait}ms 后重试（第 ${attempt + 1}/${maxRetries} 次）`)
+              await sleep(wait)
+              continue
+            }
+          }
+          lastPersistLockTimeout = lockTimeout
           logger.warn(`settings update 失败（仅本次运行生效）: ${e && e.message}`)
+          if (lockTimeout) logger.warn(`settings 写入锁重试耗尽：共 ${attempt + 1} 次尝试，耗时 ${Date.now() - startedAt}ms`)
+          return false
         }
       }
-      return false
     }
 
     /**
@@ -392,7 +437,10 @@ export default {
             // 否则用户无法察觉 profile 落盘失败（设置重启即还原）。
             const persisted = await persist(patch)
             if (!persisted) {
-              sendJson(res, 503, { ok: false, error: 'settings 服务不可用：设置仅本次运行生效，重启即还原', settings: effective() })
+              const error = lastPersistLockTimeout
+                ? '保存冲突：profile 写入锁被占用，重试后仍超时（本次修改仅本次运行生效，请稍后重试）'
+                : 'settings 服务不可用：设置仅本次运行生效，重启即还原'
+              sendJson(res, 503, { ok: false, error, settings: effective() })
               return
             }
             sendJson(res, 200, { ok: true, settings: effective() })
